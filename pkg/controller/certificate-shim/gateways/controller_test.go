@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	gwapi "sigs.k8s.io/gateway-api/apis/v1"
 	gwclient "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
+	gwapilisters "sigs.k8s.io/gateway-api/pkg/client/listers/apis/v1"
 
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmclient "github.com/cert-manager/cert-manager/pkg/client/clientset/versioned"
@@ -48,12 +50,12 @@ func Test_controller_Register(t *testing.T) {
 	tests := []struct {
 		name           string
 		existingCert   *cmapi.Certificate
-		givenCall      func(*testing.T, cmclient.Interface, gwclient.Interface)
+		givenCall      func(*testing.T, cmclient.Interface, gwclient.Interface, gwapilisters.GatewayLister)
 		expectAddCalls []types.NamespacedName
 	}{
 		{
 			name: "gateway is re-queued when an 'Added' event is received for this gateway",
-			givenCall: func(t *testing.T, _ cmclient.Interface, c gwclient.Interface) {
+			givenCall: func(t *testing.T, _ cmclient.Interface, c gwclient.Interface, _ gwapilisters.GatewayLister) {
 				_, err := c.GatewayV1().Gateways("namespace-1").Create(t.Context(), &gwapi.Gateway{
 					Namespace: "namespace-1",
 					Name:      "gateway-1",
@@ -69,7 +71,7 @@ func Test_controller_Register(t *testing.T) {
 		},
 		{
 			name: "gateway is re-queued when an 'Updated' event is received for this gateway",
-			givenCall: func(t *testing.T, _ cmclient.Interface, c gwclient.Interface) {
+			givenCall: func(t *testing.T, _ cmclient.Interface, c gwclient.Interface, _ gwapilisters.GatewayLister) {
 				// We can't use the gateway-api fake.NewSimpleClientset due to
 				// Gateway being pluralized as "gatewaies" instead of
 				// "gateways". The trick is thus to use Create instead.
@@ -101,7 +103,7 @@ func Test_controller_Register(t *testing.T) {
 		},
 		{
 			name: "gateway is re-queued when a 'Deleted' event is received for this gateway",
-			givenCall: func(t *testing.T, _ cmclient.Interface, c gwclient.Interface) {
+			givenCall: func(t *testing.T, _ cmclient.Interface, c gwclient.Interface, _ gwapilisters.GatewayLister) {
 				_, err := c.GatewayV1().Gateways("namespace-1").Create(t.Context(), &gwapi.Gateway{
 					Namespace: "namespace-1",
 					Name:      "gateway-1",
@@ -126,7 +128,7 @@ func Test_controller_Register(t *testing.T) {
 		},
 		{
 			name: "gateway is re-queued when an 'Added' event is received for its child Certificate",
-			givenCall: func(t *testing.T, c cmclient.Interface, _ gwclient.Interface) {
+			givenCall: func(t *testing.T, c cmclient.Interface, _ gwclient.Interface, _ gwapilisters.GatewayLister) {
 				_, err := c.CertmanagerV1().Certificates("namespace-1").Create(t.Context(), &cmapi.Certificate{
 					Namespace: "namespace-1",
 					Name:      "cert-1",
@@ -154,7 +156,7 @@ func Test_controller_Register(t *testing.T) {
 					Name:      "gateway-2",
 				}, gatewayGVK)},
 			},
-			givenCall: func(t *testing.T, c cmclient.Interface, _ gwclient.Interface) {
+			givenCall: func(t *testing.T, c cmclient.Interface, _ gwclient.Interface, _ gwapilisters.GatewayLister) {
 				_, err := c.CertmanagerV1().Certificates("namespace-1").Update(t.Context(), &cmapi.Certificate{
 					Namespace: "namespace-1",
 					Name:      "cert-1",
@@ -182,11 +184,52 @@ func Test_controller_Register(t *testing.T) {
 					Name:      "gateway-2",
 				}, gatewayGVK)},
 			},
-			givenCall: func(t *testing.T, c cmclient.Interface, _ gwclient.Interface) {
+			givenCall: func(t *testing.T, c cmclient.Interface, _ gwclient.Interface, _ gwapilisters.GatewayLister) {
 				// err := c.CertmanagerV1().Certificates("namespace-1").Delete(t.Context(), "cert-1", metav1.DeleteOptions{})
 				// require.NoError(t, err)
 			},
 			expectAddCalls: []types.NamespacedName{
+				{
+					Namespace: "namespace-1",
+					Name:      "gateway-2",
+				},
+			},
+		},
+		{
+			name: "gateway is re-queued when the Ingress controlling a Certificate named after its TLS Secret is gone",
+			existingCert: &cmapi.Certificate{
+				Namespace: "namespace-1",
+				Name:      "gw-tls",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&networkingv1.Ingress{
+					Namespace: "namespace-1",
+					Name:      "ingress-1",
+				}, networkingv1.SchemeGroupVersion.WithKind("Ingress"))},
+			},
+			givenCall: func(t *testing.T, cm cmclient.Interface, c gwclient.Interface, gwl gwapilisters.GatewayLister) {
+				_, err := c.GatewayV1().Gateways("namespace-1").Create(t.Context(), &gwapi.Gateway{
+					Namespace: "namespace-1",
+					Name:      "gateway-2",
+					Spec: gwapi.GatewaySpec{Listeners: []gwapi.Listener{{
+						TLS: &gwapi.ListenerTLSConfig{CertificateRefs: []gwapi.SecretObjectReference{{Name: "gw-tls"}}},
+					}}},
+				}, metav1.CreateOptions{})
+				require.NoError(t, err)
+
+				require.Eventually(t, func() bool {
+					_, err := gwl.Gateways("namespace-1").Get("gateway-2")
+					return err == nil
+				}, wait.ForeverTestTimeout, 10*time.Millisecond)
+
+				err = cm.CertmanagerV1().Certificates("namespace-1").Delete(t.Context(), "gw-tls", metav1.DeleteOptions{})
+				require.NoError(t, err)
+			},
+			expectAddCalls: []types.NamespacedName{
+				// Create
+				{
+					Namespace: "namespace-1",
+					Name:      "gateway-2",
+				},
+				// Delete Certificate whose controller is gone
 				{
 					Namespace: "namespace-1",
 					Name:      "gateway-2",
@@ -225,7 +268,7 @@ func Test_controller_Register(t *testing.T) {
 			b.Start()
 			defer b.Stop()
 
-			test.givenCall(t, b.CMClient, b.GWClient)
+			test.givenCall(t, b.CMClient, b.GWClient, b.Context.GWShared.Gateway().V1().Gateways().Lister())
 
 			// We have no way of knowing when the informers will be done adding
 			// items to the queue due to the "shared informer" architecture:

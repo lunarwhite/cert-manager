@@ -73,6 +73,22 @@ func (c *controller) Register(ctx *controllerpkg.Context) (workqueue.TypedRateLi
 		return nil, nil, fmt.Errorf("error setting up event handler: %v", err)
 	}
 
+	// Requeue Gateways that were refused a Certificate controlled by an Ingress
+	// or another Gateway once that object lets go of it. The Ingress informer
+	// stays out of mustSync so that a missing Ingress RBAC only disables this
+	// hand-over.
+	gwInf := ctx.GWShared.Gateway().V1().Gateways().Informer()
+	if _, err := ctx.SharedInformerFactory.Certmanager().V1().Certificates().Informer().AddEventHandler(shimhelper.CertificateDeletedHandler(
+		c.queue,
+		gwInf.GetIndexer(),
+		shimhelper.ControllerCaches{
+			Ingresses: ctx.KubeSharedInformerFactory.Ingresses().Informer(),
+			Gateways:  gwInf,
+		},
+	)); err != nil {
+		return nil, nil, fmt.Errorf("error setting up event handler: %v", err)
+	}
+
 	mustSync := []cache.InformerSynced{
 		ctx.GWShared.Gateway().V1().Gateways().Informer().HasSynced,
 		ctx.SharedInformerFactory.Certmanager().V1().Certificates().Informer().HasSynced,

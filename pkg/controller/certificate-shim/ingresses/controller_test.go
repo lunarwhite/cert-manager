@@ -210,3 +210,55 @@ func Test_controller_Register(t *testing.T) {
 		})
 	}
 }
+
+func Test_controller_Register_requeuesRefusedIngress(t *testing.T) {
+	b := &testpkg.Builder{
+		T: t,
+		KubeObjects: []runtime.Object{&networkingv1.Ingress{
+			Namespace: "namespace-1",
+			Name:      "ingress-2",
+			Spec:      networkingv1.IngressSpec{TLS: []networkingv1.IngressTLS{{SecretName: "ing-tls"}}},
+		}},
+		CertManagerObjects: []runtime.Object{&cmapi.Certificate{
+			Namespace: "namespace-1",
+			Name:      "ing-tls",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&networkingv1.Ingress{
+				Namespace: "namespace-1",
+				Name:      "ingress-1",
+			}, ingressGVK)},
+		}},
+	}
+	b.Init()
+
+	queue, _, err := (&controller{}).Register(b.Context)
+	require.NoError(t, err)
+
+	b.Start()
+	defer b.Stop()
+
+	defer queue.ShutDown()
+	backstop := time.AfterFunc(wait.ForeverTestTimeout, queue.ShutDown)
+	defer backstop.Stop()
+
+	get := func() types.NamespacedName {
+		key, shutdown := queue.Get()
+		require.False(t, shutdown, "queue shut down before the expected keys arrived")
+		queue.Done(key)
+		return key
+	}
+	expectKeys := []types.NamespacedName{
+		{Namespace: "namespace-1", Name: "ingress-1"},
+		{Namespace: "namespace-1", Name: "ingress-2"},
+	}
+
+	// Drain the startup keys first, because the workqueue holds back a key that
+	// is added again before Done: ingress-2 is queued by its own Add, ingress-1
+	// as the controller of ing-tls.
+	assert.ElementsMatch(t, expectKeys, []types.NamespacedName{get(), get()})
+
+	err = b.CMClient.CertmanagerV1().Certificates("namespace-1").Delete(t.Context(), "ing-tls", metav1.DeleteOptions{})
+	require.NoError(t, err)
+
+	// ingress-1 is gone, so its Certificate's name is handed over to ingress-2.
+	assert.ElementsMatch(t, expectKeys, []types.NamespacedName{get(), get()})
+}

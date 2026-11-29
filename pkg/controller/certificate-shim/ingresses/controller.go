@@ -88,6 +88,16 @@ func (c *controller) Register(ctx *controllerpkg.Context) (workqueue.TypedRateLi
 		return nil, nil, fmt.Errorf("error setting up event handler: %v", err)
 	}
 
+	// Requeue Ingresses that were refused a Certificate controlled by another
+	// Ingress once that Ingress lets go of it.
+	if _, err := cmShared.Certmanager().V1().Certificates().Informer().AddEventHandler(shimhelper.CertificateDeletedHandler(
+		queue,
+		ingressInformer.Informer().GetIndexer(),
+		shimhelper.ControllerCaches{Ingresses: ingressInformer.Informer()},
+	)); err != nil {
+		return nil, nil, fmt.Errorf("error setting up event handler: %v", err)
+	}
+
 	return queue, mustSync, nil
 }
 

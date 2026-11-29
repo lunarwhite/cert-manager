@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -192,6 +193,50 @@ func Test_controller_Register(t *testing.T) {
 				{Namespace: "namespace-1", Name: "ls-3"},
 				// Certificate create triggers requeue of ls-3 via parent index
 				{Namespace: "namespace-1", Name: "ls-3"},
+			},
+		},
+		{
+			name: "listenerset is re-queued when the Ingress controlling a Certificate named after its TLS Secret is gone",
+			existingCert: &cmapi.Certificate{
+				Namespace: "namespace-1",
+				Name:      "ls-tls",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&networkingv1.Ingress{
+					Namespace: "namespace-1",
+					Name:      "ingress-1",
+				}, networkingv1.SchemeGroupVersion.WithKind("Ingress"))},
+			},
+			givenCall: func(t *testing.T, cm cmclient.Interface, c gwclient.Interface, lsl gwapilisters.ListenerSetLister) {
+				// No parentRef: a parent Gateway's events would also re-queue
+				// ls-5 and hide a missing re-queue from the Certificate delete.
+				_, err := c.GatewayV1().ListenerSets("namespace-1").Create(t.Context(),
+					&gwapi.ListenerSet{
+						Namespace: "namespace-1",
+						Name:      "ls-5",
+						Spec: gwapi.ListenerSetSpec{
+							Listeners: []gwapi.ListenerEntry{{
+								TLS: &gwapi.ListenerTLSConfig{
+									CertificateRefs: []gwapi.SecretObjectReference{{Name: "ls-tls"}},
+								},
+							}},
+						},
+					},
+					metav1.CreateOptions{},
+				)
+				require.NoError(t, err)
+
+				require.Eventually(t, func() bool {
+					_, err := lsl.ListenerSets("namespace-1").Get("ls-5")
+					return err == nil
+				}, wait.ForeverTestTimeout, 10*time.Millisecond)
+
+				err = cm.CertmanagerV1().Certificates("namespace-1").Delete(t.Context(), "ls-tls", metav1.DeleteOptions{})
+				require.NoError(t, err)
+			},
+			expectAddCalls: []types.NamespacedName{
+				// Create ListenerSet
+				{Namespace: "namespace-1", Name: "ls-5"},
+				// Delete Certificate whose controller is gone
+				{Namespace: "namespace-1", Name: "ls-5"},
 			},
 		},
 	}
